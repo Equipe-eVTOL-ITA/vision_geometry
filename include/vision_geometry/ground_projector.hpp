@@ -120,6 +120,23 @@ struct CameraCalibration
   /// Lado real do alvo quadrado, em metros. Usado só pelo PnP.
   double target_size{1.0};
 
+  /// Quanto o resultado do PnP pode se afastar do plano informado antes de ser
+  /// descartado, em metros.
+  ///
+  /// Errar a escala do alvo desloca o ponto AO LONGO DO RAIO, o que sempre o
+  /// tira do plano — por isso esta única checagem pega toda a família de erros
+  /// de escala: caixa recortada pela borda, alvo de tamanho diferente do
+  /// configurado, detecção parcial por oclusão. A folga precisa cobrir a altura
+  /// real das bases (que é justamente o motivo de se usar PnP em vez de plano)
+  /// sem admitir absurdos como um alvo abaixo do solo.
+  double pnp_max_plane_deviation{1.5};
+
+  /// Margem, em pixels, para considerar que a caixa encosta na borda da imagem.
+  ///
+  /// Caixa recortada tem tamanho menor que o do alvo, e o PnP lê isso como
+  /// distância maior. Ver o comentário em projectBySquarePnP.
+  double border_margin_px{2.0};
+
   /// Constrói os intrínsecos a partir do campo de visão da câmera bruta,
   /// reproduzindo o recorte central para quadrado e o redimensionamento que o
   /// nó de câmera aplica antes de publicar.
@@ -246,6 +263,30 @@ public:
       return projectToPlane(pose, bbox, fallback_plane_z);
     }
 
+    // CAIXA ENCOSTADA NA BORDA: o TAMANHO não é confiável.
+    //
+    // Todo o poder do PnP vem de comparar o tamanho APARENTE com o tamanho real
+    // conhecido. Quando o alvo está saindo do quadro, o detector recorta a
+    // caixa na borda da imagem, e o que sobra é menor que o alvo — sem que nada
+    // sinalize isso. O PnP então conclui, corretamente para os dados que
+    // recebeu, que o alvo está muito mais longe do que está.
+    //
+    // Medido em SITL, base saindo pela direita a 2,36 m de altura:
+    //
+    //     cx=0.836  lado=302px  -> PnP (-0.09, -0.65,  -0.06)   a 0,9 m   ok
+    //     cx=0.918  lado=244px  -> PnP (-0.10, -0.16,  +0.48)   a 1,4 m   ok
+    //     cx=0.959  lado= 63px  -> PnP (-0.41, +5.03, +10.09)   a 6,6 m   FANTASMA
+    //     cx=0.970  lado= 46px  -> PnP (-0.55, +7.72, +14.75)   a 9,3 m   FANTASMA
+    //
+    // A missão perseguia esse fantasma para fora da arena, perdia a detecção no
+    // caminho e voltava a varrer — indo e voltando indefinidamente.
+    //
+    // Na borda, a DIREÇÃO do centro ainda é utilizável; só a escala não é. Por
+    // isso caímos na projeção por plano, que não depende do tamanho.
+    if (touchesBorder(bbox)) {
+      return projectToPlane(pose, bbox, fallback_plane_z);
+    }
+
     const auto [cx_px, cy_px] = centerInPixels(bbox);
 
     cv::RotatedRect rect(
@@ -329,7 +370,58 @@ public:
     const Eigen::Matrix3d R_world_cam = R_world_body * bodyFromCamera();
     const Eigen::Vector3d camera_world = cameraOriginInWorld(pose, R_world_body);
 
-    return camera_world + R_world_cam * target_in_camera;
+    const Eigen::Vector3d resultado = camera_world + R_world_cam * target_in_camera;
+
+    // SANIDADE FÍSICA: o alvo tem de estar PERTO DO PLANO.
+    //
+    // Quem chama esta função sabe onde o solo está — é o `fallback_plane_z`. O
+    // alvo pode estar sobre uma base de altura desconhecida, daí a folga, mas
+    // não pode estar dez metros abaixo do chão.
+    //
+    // Esta é a rede que pega qualquer erro de escala, não só o da caixa
+    // recortada: alvo de tamanho diferente do configurado em `target_size`,
+    // caixa mal ajustada, detecção parcial por oclusão. Em todos esses casos o
+    // PnP erra a DISTÂNCIA, e errar a distância desloca o ponto ao longo do
+    // raio — o que sempre o afasta do plano. O sintoma é sempre o mesmo, então
+    // a checagem também pode ser.
+    //
+    // No caso medido acima, o fantasma vinha com z = +10.09 m: em FRD, dez
+    // metros ABAIXO do solo. Absurdo físico, e portanto trivial de rejeitar.
+    if (std::abs(resultado.z() - fallback_plane_z) > calib_.pnp_max_plane_deviation) {
+      return projectToPlane(pose, bbox, fallback_plane_z);
+    }
+
+    return resultado;
+  }
+
+  /// A caixa encosta (ou passa) na borda da imagem?
+  ///
+  /// Uma caixa recortada pela borda tem tamanho menor que o do alvo, e qualquer
+  /// medida que dependa da escala — o PnP, sobretudo — fica errada sem aviso.
+  bool touchesBorder(const BoundingBox & bbox) const
+  {
+    const auto [cx, cy] = centerInPixels(bbox);
+    const auto [w, h] = sizeInPixels(bbox);
+
+    // Extensão do retângulo GIRADO projetada em cada eixo da imagem.
+    //
+    // Usar o raio do círculo circunscrito (semi-diagonal) seria mais simples,
+    // mas conservador demais: uma caixa de 400 px numa imagem de 800 só
+    // escaparia nos 30% centrais, e o PnP ficaria desligado justamente quando o
+    // alvo aparece grande — que é quando ele é mais confiável.
+    //
+    // Com θ = 0 isto se reduz a w/2 e h/2, como tem de ser.
+    const double c = std::abs(std::cos(bbox.rotation));
+    const double s = std::abs(std::sin(bbox.rotation));
+    const double meia_extensao_x = 0.5 * (w * c + h * s);
+    const double meia_extensao_y = 0.5 * (w * s + h * c);
+
+    const double margem = calib_.border_margin_px;
+
+    return cx - meia_extensao_x <= margem ||
+           cy - meia_extensao_y <= margem ||
+           cx + meia_extensao_x >= calib_.image_width - margem ||
+           cy + meia_extensao_y >= calib_.image_height - margem;
   }
 
   /// Rebaixa um ponto para o plano z = plane_z, mantendo a direção vista da

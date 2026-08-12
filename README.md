@@ -118,6 +118,46 @@ de posição sem nenhuma mensagem de erro.
 Aqui a ordem correta está fixada e os testes `ProjectBySquarePnP.*` a travam:
 com a ordem errada eles falham devolvendo a própria posição do drone.
 
+## As guardas contra erro de escala do PnP
+
+Todo o poder do PnP vem de comparar o tamanho **aparente** do alvo com o tamanho
+real conhecido. Quando o tamanho aparente está errado, o PnP erra a distância — e
+errar a distância desloca o ponto **ao longo do raio**, para longe.
+
+Medido em SITL, uma base saindo do quadro pela direita, drone a 2,36 m:
+
+| centro x | lado (px) | PnP sem guarda |
+|---|---|---|
+| 0.836 | 302 | `(-0.09, -0.65, -0.06)` — a 0,9 m ✓ |
+| 0.918 | 244 | `(-0.10, -0.16, +0.48)` — a 1,4 m ✓ |
+| **0.959** | **63** | `(-0.41, +5.03, +10.09)` — a 6,6 m ✗ |
+| 0.970 | 46 | `(-0.55, +7.72, +14.75)` — a 9,3 m ✗ |
+
+O `+10.09` é o que denuncia: em FRD z positivo é para baixo, então o PnP estava
+afirmando que a base estava **dez metros abaixo do chão**. A missão perseguiu
+esse fantasma para fora da arena, perdeu a detecção no caminho, voltou a varrer,
+viu de novo — indo e voltando indefinidamente, sem uma única mensagem de erro.
+
+Duas guardas, por caminhos independentes:
+
+**`pnp_max_plane_deviation`** (padrão 1,5 m) — se o resultado do PnP cai a mais
+que isso do plano informado, ele é descartado e usa-se a projeção por plano.
+Como todo erro de escala afasta o ponto do plano, esta única checagem pega a
+família inteira: caixa recortada, alvo de tamanho diferente do configurado,
+detecção parcial por oclusão. A folga tem de cobrir a altura real dos alvos —
+com bases de até 1,5 m e plano em −0,75, o desvio legítimo não passa de 0,75 m.
+
+**`border_margin_px`** (padrão 2 px) — caixa cuja extensão alcança a margem da
+imagem está recortada, e o tamanho não vale. Usa-se a extensão do retângulo
+**girado** projetada em cada eixo, e não o raio do círculo circunscrito: este
+último desligaria o PnP em quase todo o quadro para alvos grandes, que é
+justamente quando ele é mais confiável.
+
+> Curiosidade útil para depurar: no caso medido acima, quem salvou foi a guarda
+> do **plano**, não a da borda. A caixa não encostava na margem — o centro estava
+> a 33 px dela. A largura desabou de 244 para 39 px porque a segmentação HSV
+> perdeu parte da base na periferia do quadro. Encolher não é só recortar.
+
 ## Testes
 
 ```bash
