@@ -8,6 +8,8 @@
 // para BAIXO. Drone a 5 m de altura tem z = -5; o solo tem z = 0.
 
 #include <cmath>
+#include <tuple>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -214,21 +216,38 @@ TEST(ProjectBySquarePnP, QuadradoCentradoDaAAlturaCerta)
   EXPECT_NEAR(p.z(), 0.0, 5e-2) << "deve recuperar o solo sem lhe ser informado";
 }
 
-TEST(ProjectBySquarePnP, NaoPrecisaSuporAAlturaDoAlvo)
+TEST(ProjectBySquarePnP, RecuperaAAlturaDoAlvoDentroDaTolerancia)
 {
   CameraCalibration c = alignedCamera();
   c.target_size = 1.0;
+  c.pnp_max_plane_deviation = 1.5;
   GroundProjector proj(c);
 
-  // Mesmo alvo, agora a 2 m do drone: ocupa 400*1/2 = 200 px.
-  BoundingBox b = centered(200.0 / 800.0);
+  // Uma base de 1 m de altura sobre o solo: o alvo está em z = -1, enquanto o
+  // palpite de plano informado é o próprio solo, z = 0. É EXATAMENTE para isto
+  // que o PnP existe — descobrir a altura da base sem que ninguém a informe.
+  //
+  // A 4 m de distância do drone, o alvo de 1 m ocupa 400*1/4 = 100 px.
+  BoundingBox b = centered(100.0 / 800.0);
 
-  // O palpite de plano dado é deliberadamente errado (0.0, ou seja 5 m abaixo).
   const auto p = proj.projectBySquarePnP(hovering(5.0), b, 0.0);
 
-  // O PnP deve achar 2 m abaixo do drone, isto é z = -3, e ignorar o palpite.
-  EXPECT_NEAR(p.z(), -3.0, 1e-1);
+  EXPECT_NEAR(p.z(), -1.0, 1e-1) << "deve achar o topo da base, nao o palpite";
+  EXPECT_GT(std::abs(p.z()), 0.1) << "se tivesse caido no plano, z seria 0";
 }
+
+// NOTA SOBRE O TESTE ACIMA, que já existiu com outra premissa.
+//
+// A versão original punha o alvo a 3 m do plano informado e exigia que o PnP
+// ignorasse o palpite por completo. Essa premissa não se sustenta neste
+// domínio: uma base de pouso tem altura conhecida e limitada — no perfil da
+// fase 1, `max_base_height` é 1,5 m — e um resultado a 3 m do plano não é uma
+// base, é erro de escala.
+//
+// Foi um alvo assim, a 10 m ABAIXO do solo, que tirou o drone da arena em SITL.
+// O PnP sem limite não é mais informativo: é apenas menos protegido. A
+// tolerância virou parâmetro (`pnp_max_plane_deviation`) justamente para que
+// cada missão declare o quanto conhece do seu alvo.
 
 TEST(ProjectBySquarePnP, CaixaDegeneradaCaiNoPlano)
 {
@@ -319,4 +338,147 @@ TEST(Calibracao, CaixaEmPixelsEquivaleANormalizada)
 
   EXPECT_NEAR(a.x(), c.x(), 1e-9);
   EXPECT_NEAR(a.y(), c.y(), 1e-9);
+}
+
+// --- Guardas contra escala errada no PnP -------------------------------------
+//
+// Todos os casos abaixo vêm de um voo real em SITL, em que a missão perseguiu
+// uma base fantasma para fora da arena. Os números são os medidos.
+
+TEST(ProjectBySquarePnP, CaixaRecortadaNaBordaNaoViraAlvoDistante)
+{
+  CameraCalibration c = verticalCamera();
+  c.target_size = 1.0;
+  GroundProjector proj(c);
+
+  DronePose pose = hovering(2.36);
+
+  // Base saindo pela direita do quadro: o detector recorta a caixa na borda e
+  // o que sobra tem 63 px de lado, contra os ~300 px que ela tinha inteira.
+  // O PnP, sozinho, conclui que o alvo está a 6,6 m e 10 m ABAIXO do solo.
+  BoundingBox recortada;
+  recortada.center_x = 0.959;
+  recortada.center_y = 0.527;
+  recortada.width = 0.0488;
+  recortada.height = 0.0788;
+  recortada.rotation = 0.0;
+
+  const auto p = proj.projectBySquarePnP(pose, recortada, 0.0);
+
+  // NOTA sobre QUAL guarda pega este caso.
+  //
+  // Esta caixa NÃO encosta na borda pelo teste geométrico: o centro está a
+  // 33 px da margem direita e a semi-extensão é de 20 px. O que aconteceu no
+  // voo não foi recorte na borda — foi a segmentação HSV perdendo parte da
+  // base conforme ela ia para a periferia do quadro. A largura desabou de
+  // 244 px para 39 px com o centro ainda dentro da imagem.
+  //
+  // Quem rejeita o resultado, portanto, é a guarda do PLANO, e não a da borda.
+  // As duas cobrem o mesmo sintoma — o PnP errando a escala — por caminhos
+  // independentes, e é por isso que vale ter as duas.
+  EXPECT_FALSE(proj.touchesBorder(recortada))
+    << "o centro esta dentro da imagem; nao e recorte de borda";
+
+  // Sem a guarda, isto daria z ≈ +10 m: dez metros abaixo do chão.
+  EXPECT_NEAR(p.z(), 0.0, 1e-9) << "deve cair na projecao por plano";
+
+  // E o ponto tem de caber no campo de visao. A 2,36 m com FOV de 60 graus, o
+  // ponto mais distante visivel esta a ~1,9 m do nadir.
+  const double distancia = (p.head<2>() - pose.position.head<2>()).norm();
+  EXPECT_LT(distancia, 2.5) << "distancia geometricamente impossivel: " << distancia;
+}
+
+TEST(ProjectBySquarePnP, ResultadoLongeDoPlanoEhDescartado)
+{
+  CameraCalibration c = verticalCamera();
+  c.target_size = 1.0;
+  c.pnp_max_plane_deviation = 1.5;
+  GroundProjector proj(c);
+
+  // Caixa BEM DENTRO do quadro, mas pequena demais para a altura: simula um
+  // alvo cujo tamanho real não é o configurado. O PnP acha que está longe.
+  BoundingBox pequena = centered(20.0 / 800.0);
+  const auto p = proj.projectBySquarePnP(hovering(2.5), pequena, 0.0);
+
+  EXPECT_FALSE(proj.touchesBorder(pequena)) << "esta no centro, nao na borda";
+  EXPECT_NEAR(p.z(), 0.0, 1e-9) << "fora do plano, logo descartado";
+}
+
+TEST(ProjectBySquarePnP, CaixaBoaNoMeioContinuaUsandoPnP)
+{
+  CameraCalibration c = verticalCamera();
+  c.target_size = 1.0;
+  GroundProjector proj(c);
+
+  // A guarda não pode estragar o caso normal: alvo de 1 m visto de 2,5 m ocupa
+  // 400*1/2.5 = 277 px com fx=400... aqui fx=400, entao 160 px.
+  // O PnP deve recuperar a altura sozinho, sem cair no plano.
+  BoundingBox boa = centered(160.0 / 800.0);
+  const auto p = proj.projectBySquarePnP(hovering(2.5), boa, /*palpite errado=*/ -1.0);
+
+  EXPECT_FALSE(proj.touchesBorder(boa));
+  // Se tivesse caido no plano, z seria exatamente -1.0 (o palpite).
+  EXPECT_NEAR(p.z(), 0.0, 0.2) << "deve recuperar o solo pelo PnP, nao usar o palpite";
+}
+
+TEST(ProjectBySquarePnP, TouchesBorderReconheceOsQuatroLados)
+{
+  GroundProjector proj(verticalCamera());
+
+  BoundingBox b = centered(0.1);
+  EXPECT_FALSE(proj.touchesBorder(b));
+
+  for (const auto & [cx, cy, lado] : std::vector<std::tuple<double, double, const char *>>{
+        {0.02, 0.5, "esquerda"}, {0.98, 0.5, "direita"},
+        {0.5, 0.02, "topo"}, {0.5, 0.98, "base"}}) {
+    BoundingBox na_borda = centered(0.1);
+    na_borda.center_x = cx;
+    na_borda.center_y = cy;
+    EXPECT_TRUE(proj.touchesBorder(na_borda)) << "nao detectou a borda " << lado;
+  }
+}
+
+TEST(ProjectBySquarePnP, CaixaQueRealmenteAlcancaABordaEhRejeitada)
+{
+  CameraCalibration c = verticalCamera();
+  c.target_size = 1.0;
+  GroundProjector proj(c);
+
+  // Recorte de verdade: a caixa tem 300 px de lado e o centro a 140 px da
+  // margem esquerda, então a extensão ultrapassa a borda. O tamanho reportado
+  // é o do pedaço visível, menor que o do alvo — e o PnP leria isso como
+  // distância maior.
+  BoundingBox na_borda;
+  na_borda.center_x = 140.0 / 800.0;
+  na_borda.center_y = 0.5;
+  na_borda.width = 300.0 / 800.0;
+  na_borda.height = 300.0 / 800.0;
+  na_borda.rotation = 0.0;
+
+  EXPECT_TRUE(proj.touchesBorder(na_borda));
+
+  const auto p = proj.projectBySquarePnP(hovering(2.5), na_borda, 0.0);
+  EXPECT_NEAR(p.z(), 0.0, 1e-9) << "caixa recortada nao pode usar PnP";
+}
+
+TEST(ProjectBySquarePnP, CaixaGrandeECentradaAindaUsaPnP)
+{
+  CameraCalibration c = verticalCamera();
+  c.target_size = 1.0;
+  GroundProjector proj(c);
+
+  // A guarda de borda não pode desligar o PnP justamente quando o alvo aparece
+  // grande — que é quando ele é mais confiável. Uma caixa de 300 px centrada
+  // numa imagem de 800 sobra 250 px de folga de cada lado.
+  //
+  // Com o teste antigo, que usava o raio do circulo circunscrito (212 px), o
+  // centro precisaria estar entre 214 e 586: esta caixa passaria, mas uma de
+  // 400 px ja seria rejeitada em quase todo o quadro.
+  BoundingBox grande = centered(300.0 / 800.0);
+  EXPECT_FALSE(proj.touchesBorder(grande));
+
+  // 300 px de um alvo de 1 m com fx=400 => distancia 400/300 = 1.33 m.
+  // Drone a 2.5 m => alvo em z = -2.5 + 1.33 = -1.17, dentro da tolerancia.
+  const auto p = proj.projectBySquarePnP(hovering(2.5), grande, 0.0);
+  EXPECT_NEAR(p.z(), -1.17, 0.1) << "deve usar o PnP, nao cair no plano";
 }
