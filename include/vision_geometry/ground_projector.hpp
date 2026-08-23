@@ -180,6 +180,36 @@ struct CameraCalibration
 };
 
 /// Converte detecções de imagem em posições de mundo.
+// >>> CONTRATO frames.camera-optica
+// A camera na convencao do OpenCV: z para a FRENTE no eixo optico, x para a
+// DIREITA na imagem, y para BAIXO na imagem. O corpo em FRD.
+//
+// Os extrinsecos sao a POSE DA CAMERA EXPRESSA NO CORPO. Em FRD, tz positivo
+// quer dizer camera ABAIXO do centro do drone.
+//
+// Para a camera vertical, olhando para o chao, o mapeamento e:
+//
+//     imagem +x        ->  corpo +Y (direita)
+//     imagem +y        ->  corpo -X (tras)
+//     eixo optico +Z   ->  corpo +Z (baixo)
+//
+// Isso e roll=0, pitch=0, yaw=pi/2. O yaw NAO e pi/2 porque a camera esteja
+// fisicamente girada: e porque as convencoes de imagem e de corpo ja diferem
+// de 90 graus entre si.
+//
+// CUIDADO. Extrinsecos NULOS tambem produzem uma camera "olhando para baixo" --
+// e com eles a direita da imagem vira a FRENTE do drone. Os dois olham para
+// baixo; um deles mede tudo 90 graus fora de lugar, sem erro nenhum. Os
+// configs de 2025 discordavam entre si sobre exatamente isto.
+//
+// Erro de sinal aqui nao aparece como excecao: aparece como o drone pousando
+// no lugar errado.
+//
+// INTRINSECOS: devem descrever a IMAGEM PUBLICADA pelo detector. Se o no de
+// camera recorta e redimensiona antes de publicar, calibre o fluxo publicado
+// ou use fromHorizontalFov(), que refaz a conta do recorte.
+// <<< CONTRATO
+
 class GroundProjector
 {
 public:
